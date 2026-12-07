@@ -137,11 +137,12 @@ impl TxStreamParser {
         }
 
         if self.partial_len == BURN_PAYLOAD_SIZE {
+            let asset = &self.partial_buffer[0..32];
             let amount = u64::from_be_bytes(self.partial_buffer[32..40].try_into().unwrap());
 
             unsafe {
                 if let Some(burn) = memo_ws_mut().burn.as_ref() {
-                    if amount != burn.amount {
+                    if asset != get_memo_asset(burn.asset_index) || amount != burn.amount {
                         return Err(AppSW::TxParsingFail);
                     }
                 } else {
@@ -193,56 +194,53 @@ impl TxStreamParser {
                         }
                     }
 
-                    // Now we have asset(32) + dest(32) + has_extra(1)
-                    let has_extra = self.partial_buffer[64];
-                    self.partial_len = 0; // Reset for next component
+                    let idx = self.transfers_parsed as usize;
+                    let ws = memo_ws_mut();
+                    if idx >= ws.outs.len() {
+                        return Err(AppSW::TxParsingFail);
+                    }
+                    let out = &ws.outs[idx];
+                    if self.partial_buffer[0..32] != get_memo_asset(out.asset_index)
+                        || self.partial_buffer[32..64] != out.dest
+                    {
+                        return Err(AppSW::TxParsingFail);
+                    }
 
-                    if has_extra == 1 {
-                        // Move to reading extra length
-                        self.partial_type = PartialType::ExtraLength;
-                        // Continue in next iteration
-                    } else {
-                        // No extra data, move directly to commitment
-                        self.partial_type = PartialType::Commitment;
-                        // Continue in next iteration
+                    let has_extra = self.partial_buffer[64];
+                    self.partial_len = 0;
+
+                    match has_extra {
+                        0 => self.partial_type = PartialType::Commitment,
+                        1 => self.partial_type = PartialType::ExtraLength,
+                        _ => return Err(AppSW::TxParsingFail),
                     }
                 }
 
                 PartialType::ExtraLength => {
-                    // Continue reading varint for extra data length
-                    let start_off = off;
+                    let needed = 2 - self.partial_len;
+                    let available = core::cmp::min(needed, data.len() - off);
 
-                    for i in off..data.len() {
-                        if self.partial_len >= 9 {
-                            return Err(AppSW::TxParsingFail);
-                        }
+                    self.partial_buffer[self.partial_len..self.partial_len + available]
+                        .copy_from_slice(&data[off..off + available]);
 
-                        self.partial_buffer[self.partial_len] = data[i];
-                        self.partial_len += 1;
-                        off += 1;
-                        consumed += 1;
+                    off += available;
+                    consumed += available;
+                    self.partial_len += available;
 
-                        if data[i] & 0x80 == 0 {
-                            // Varint complete, parse it
-                            let (extra_len, _) =
-                                read_varint(&self.partial_buffer[..self.partial_len])?;
-                            self.partial_len = 0; // Reset for next component
-
-                            if extra_len > 0 {
-                                self.partial_type = PartialType::ExtraData(extra_len);
-                            } else {
-                                // Zero-length extra, move to commitment
-                                self.partial_type = PartialType::Commitment;
-                            }
-                            break;
-                        }
-                    }
-
-                    if off == start_off || self.partial_type == PartialType::ExtraLength {
-                        // No progress made or still reading varint
+                    if self.partial_len < 2 {
                         return Ok((None, consumed));
                     }
-                    // Continue to next state
+
+                    let extra_len =
+                        u16::from_be_bytes([self.partial_buffer[0], self.partial_buffer[1]])
+                            as usize;
+                    self.partial_len = 0;
+
+                    if extra_len > 0 {
+                        self.partial_type = PartialType::ExtraData(extra_len);
+                    } else {
+                        self.partial_type = PartialType::Commitment;
+                    }
                 }
 
                 PartialType::ExtraData(total_len) => {
@@ -310,51 +308,6 @@ impl TxStreamParser {
             }
         }
     }
-
-    fn continue_varint(&mut self, data: &[u8]) -> Result<(Option<usize>, usize), AppSW> {
-        let mut consumed = 0;
-
-        for &byte in data {
-            if self.partial_len >= 9 {
-                return Err(AppSW::TxParsingFail);
-            }
-
-            self.partial_buffer[self.partial_len] = byte;
-            self.partial_len += 1;
-            consumed += 1;
-
-            if byte & 0x80 == 0 {
-                // Varint complete, parse it
-                let (value, _) = read_varint(&self.partial_buffer[..self.partial_len])?;
-                return Ok((Some(value), consumed));
-            }
-        }
-
-        Ok((None, consumed))
-    }
-}
-
-fn read_varint(data: &[u8]) -> Result<(usize, usize), AppSW> {
-    let mut value = 0usize;
-    let mut shift = 0;
-    let mut consumed = 0;
-
-    for &byte in data {
-        if consumed >= 9 {
-            return Err(AppSW::TxParsingFail);
-        }
-
-        value |= ((byte & 0x7F) as usize) << shift;
-        consumed += 1;
-
-        if byte & 0x80 == 0 {
-            return Ok((value, consumed));
-        }
-
-        shift += 7;
-    }
-
-    Err(AppSW::TxParsingFail)
 }
 
 fn transfer_tail_len_after_commit(tx_version: u8) -> usize {

@@ -349,7 +349,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "legder-xelis"
+name = "ledger-xelis"
 version = "1.7.2"
 dependencies = [
  "include_gif",

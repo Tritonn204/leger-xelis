@@ -1,6 +1,6 @@
 use crate::app_ui::address::ui_display_pk;
+use crate::crypto::ristretto::xelis_public_from_private;
 use crate::crypto::secure::with_derived_key;
-use crate::crypto::{address::*, public_key::*, ristretto::*};
 use crate::{utils::Bip32Path, AppSW};
 use ledger_device_sdk::io::Comm;
 
@@ -12,11 +12,9 @@ pub fn handler_get_public_key(comm: &mut Comm, display: bool) -> Result<(), AppS
         Ok(pk_comp.to_le_bytes())
     })?;
     if display {
-        let is_mainnet = true;
-        let xpk = XelisPublicKey::new(CompressedRistretto::from_le_bytes(pk_le));
-        let addr = Address::new(is_mainnet, xpk);
-        let (addr_bytes, len) = addr.to_bytes().map_err(|_| AppSW::TxSignFail)?;
-        if !ui_display_pk(&addr_bytes[..len])? { return Err(AppSW::Deny); }
+        if !ui_display_pk(&pk_le)? {
+            return Err(AppSW::Deny);
+        }
     }
     comm.append(&[32u8]);
     comm.append(&pk_le);
